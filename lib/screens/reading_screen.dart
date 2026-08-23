@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../models/chapter.dart';
@@ -45,6 +47,19 @@ class _ReadingScreenState extends State<ReadingScreen> {
   /// now, or null when nothing is being narrated. Indexes [Chapter.chinese].
   ({int start, int end})? _spoken;
 
+  /// How far into the current chapter's recording playback has reached, and
+  /// how long that recording runs. Both stay at zero while the speech engine
+  /// reads a chapter that has no recording yet — there the text itself shows
+  /// where the narration is.
+  Duration _elapsed = Duration.zero;
+  Duration _total = Duration.zero;
+
+  /// The recording's position as a fraction, or null when there is no
+  /// recording playing to draw a line for.
+  double? get _progress => _total > Duration.zero
+      ? (_elapsed.inMilliseconds / _total.inMilliseconds).clamp(0.0, 1.0)
+      : null;
+
   Chapter get _chapter => widget.chapters[_index];
 
   @override
@@ -55,10 +70,10 @@ class _ReadingScreenState extends State<ReadingScreen> {
     _audio = AudioService()
       ..onStart = _onStart
       ..onProgress = _onProgress
+      ..onPosition = _onPosition
       ..onComplete = _onComplete
       ..onError = _onError;
     _audioReady = _audio.init();
-    _isPlaying = true;
   }
 
   @override
@@ -80,11 +95,21 @@ class _ReadingScreenState extends State<ReadingScreen> {
     }
   }
 
+  void _onPosition(Duration elapsed, Duration total) {
+    if (mounted) {
+      setState(() {
+        _elapsed = elapsed;
+        _total = total;
+      });
+    }
+  }
+
   void _onComplete() {
     if (mounted) {
       setState(() {
         _isPlaying = false;
         _spoken = null;
+        _elapsed = Duration.zero;
       });
     }
   }
@@ -96,6 +121,7 @@ class _ReadingScreenState extends State<ReadingScreen> {
     setState(() {
       _isPlaying = false;
       _spoken = null;
+      _elapsed = Duration.zero;
     });
     _notice('Narration stopped: $message');
   }
@@ -107,6 +133,8 @@ class _ReadingScreenState extends State<ReadingScreen> {
       _index = index;
       _isPlaying = false;
       _spoken = null;
+      _elapsed = Duration.zero;
+      _total = Duration.zero;
     });
   }
 
@@ -128,32 +156,46 @@ class _ReadingScreenState extends State<ReadingScreen> {
         setState(() {
           _isPlaying = false;
           _spoken = null;
+          _elapsed = Duration.zero;
         });
       }
       return;
     }
 
-    if (!_audio.supported) {
-      _notice('This device cannot read the text aloud.');
-      return;
-    }
-
-    // Make sure language, rate, and callbacks are set before speaking.
+    // Make sure the recordings are indexed and both engines are configured
+    // before anything is asked to play.
     await _audioReady;
 
-    final bool hasVoice = await _audio.ensureChineseVoice();
-    if (!mounted) {
-      return;
-    }
-    if (!hasVoice) {
-      _notice('No Chinese voice is installed. Add one in system settings.');
-      return;
+    // A chapter whose recording has not been added yet falls back to the
+    // speech engine, which needs a voice this device may not have.
+    if (!_audio.hasRecording(_chapter.number)) {
+      if (!_audio.canSpeak) {
+        _notice('This device cannot read the text aloud.');
+        return;
+      }
+      final bool hasVoice = await _audio.ensureChineseVoice();
+      if (!mounted) {
+        return;
+      }
+      if (!hasVoice) {
+        _notice('No Chinese voice is installed. Add one in system settings.');
+        return;
+      }
     }
 
-    // Flip to "stop" straight away so a second tap interrupts the utterance
-    // rather than starting a duplicate one during the engine's start delay.
+    // Flip to "stop" straight away so a second tap interrupts playback rather
+    // than starting a duplicate one during the engine's start delay.
     setState(() => _isPlaying = true);
-    await _audio.speak(_chapter.chinese);
+    await _audio.play(number: _chapter.number, text: _chapter.chinese);
+  }
+
+  void _setSpeed(double speed) {
+    // The service applies the new pace itself — to a recording where it
+    // stands, to speech by picking the chapter back up. The label here only
+    // has to catch up with it, and [AudioService.speed] is set before the
+    // first await inside.
+    unawaited(_audio.setSpeed(speed));
+    setState(() {});
   }
 
   void _notice(String message) {
@@ -209,11 +251,14 @@ class _ReadingScreenState extends State<ReadingScreen> {
             _PlayerBar(
               isPlaying: _isPlaying,
               tide: tide,
+              progress: _progress,
+              speed: _audio.speed,
               canGoPrevious: _index > 0,
               canGoNext: _index < widget.chapters.length - 1,
               onPrevious: () => _goTo(_index - 1),
               onTogglePlay: _togglePlay,
               onNext: () => _goTo(_index + 1),
+              onSpeedChanged: _setSpeed,
             ),
           ],
         ),
@@ -380,16 +425,23 @@ class _Source extends StatelessWidget {
   }
 }
 
-/// Previous chapter, narration, next chapter.
+/// Width of the speed control, and of the gap that balances it on the other
+/// side of the bar.
+const double _speedSlot = 56;
+
+/// Previous chapter, narration, next chapter — and the pace it is read at.
 class _PlayerBar extends StatelessWidget {
   const _PlayerBar({
     required this.isPlaying,
     required this.tide,
+    required this.progress,
+    required this.speed,
     required this.canGoPrevious,
     required this.canGoNext,
     required this.onPrevious,
     required this.onTogglePlay,
     required this.onNext,
+    required this.onSpeedChanged,
   });
 
   final bool isPlaying;
@@ -399,11 +451,19 @@ class _PlayerBar extends StatelessWidget {
   /// is already on screen before you press it.
   final Color tide;
 
+  /// How far through the recording playback has come, or null when a recording
+  /// is not what is playing.
+  final double? progress;
+
+  /// The playback speed, always one of [AudioService.speeds].
+  final double speed;
+
   final bool canGoPrevious;
   final bool canGoNext;
   final VoidCallback onPrevious;
   final VoidCallback onTogglePlay;
   final VoidCallback onNext;
+  final ValueChanged<double> onSpeedChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -411,65 +471,158 @@ class _PlayerBar extends StatelessWidget {
     final ColorScheme colors = theme.colorScheme;
     final String action = isPlaying ? 'Stop' : 'Read aloud';
 
-    return Container(
-      padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+    return DecoratedBox(
       decoration: BoxDecoration(
         color: colors.surfaceContainer,
         border: Border(top: BorderSide(color: colors.outlineVariant)),
       ),
-      // Held to a hand's width so the controls stay together on a tablet
-      // instead of drifting out to the far corners of the screen.
-      child: Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 460),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: <Widget>[
-              IconButton(
-                onPressed: canGoPrevious ? onPrevious : null,
-                tooltip: 'Previous chapter',
-                icon: const Icon(Icons.arrow_back),
-              ),
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  FilledButton(
-                    onPressed: onTogglePlay,
-                    style: FilledButton.styleFrom(
-                      backgroundColor: tide,
-                      foregroundColor: theme.brightness == Brightness.light
-                          ? AppColors.white
-                          : AppColors.paperDark,
-                      shape: const CircleBorder(),
-                      padding: EdgeInsets.zero,
-                      minimumSize: const Size(54, 54),
-                      elevation: 0,
-                    ),
-                    child: Icon(
-                      isPlaying ? Icons.stop_rounded : Icons.play_arrow_rounded,
-                      size: 26,
-                      semanticLabel: action,
-                    ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          // A hairline of the chapter's wave colour, filling as the recording
+          // plays. It rides the bar's own top edge, so a chapter that is being
+          // spoken rather than played leaves nothing but the border.
+          SizedBox(
+            height: 2,
+            child: progress == null
+                ? null
+                : LinearProgressIndicator(
+                    value: progress,
+                    minHeight: 2,
+                    color: tide,
+                    backgroundColor: colors.surfaceContainer,
                   ),
-                  const SizedBox(height: 6),
-                  Text(
-                    action,
-                    style: AppTextStyles.caption.copyWith(
-                      fontSize: 12,
-                      color: colors.onSurfaceVariant,
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+            // Held to a hand's width so the controls stay together on a tablet
+            // instead of drifting out to the far corners of the screen.
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 460),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    // Balances the speed control opposite, so the three
+                    // transport controls stay centred on the bar.
+                    const SizedBox(width: _speedSlot),
+                    IconButton(
+                      onPressed: canGoPrevious ? onPrevious : null,
+                      tooltip: 'Previous chapter',
+                      icon: const Icon(Icons.arrow_back),
                     ),
-                  ),
-                ],
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        FilledButton(
+                          onPressed: onTogglePlay,
+                          style: FilledButton.styleFrom(
+                            backgroundColor: tide,
+                            foregroundColor: theme.brightness == Brightness.light
+                                ? AppColors.white
+                                : AppColors.paperDark,
+                            shape: const CircleBorder(),
+                            padding: EdgeInsets.zero,
+                            minimumSize: const Size(54, 54),
+                            elevation: 0,
+                          ),
+                          child: Icon(
+                            isPlaying
+                                ? Icons.stop_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 26,
+                            semanticLabel: action,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          action,
+                          style: AppTextStyles.caption.copyWith(
+                            fontSize: 12,
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                    IconButton(
+                      onPressed: canGoNext ? onNext : null,
+                      tooltip: 'Next chapter',
+                      icon: const Icon(Icons.arrow_forward),
+                    ),
+                    SizedBox(
+                      width: _speedSlot,
+                      child: _SpeedButton(
+                        speed: speed,
+                        onChanged: onSpeedChanged,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              IconButton(
-                onPressed: canGoNext ? onNext : null,
-                tooltip: 'Next chapter',
-                icon: const Icon(Icons.arrow_forward),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// The pace narration is read at.
+///
+/// A tap opens the five speeds rather than stepping through them: the reader
+/// starts at half pace, and getting back to full should not take four taps.
+class _SpeedButton extends StatelessWidget {
+  const _SpeedButton({required this.speed, required this.onChanged});
+
+  final double speed;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+
+    return PopupMenuButton<double>(
+      initialValue: speed,
+      onSelected: onChanged,
+      tooltip: 'Playback speed',
+      position: PopupMenuPosition.over,
+      padding: EdgeInsets.zero,
+      itemBuilder: (BuildContext context) => <PopupMenuEntry<double>>[
+        for (final double option in AudioService.speeds)
+          PopupMenuItem<double>(
+            value: option,
+            height: 42,
+            child: Text(
+              _speedLabel(option),
+              style: AppTextStyles.figure.copyWith(
+                fontSize: 14,
+                color: option == speed
+                    ? colors.onSurface
+                    : colors.onSurfaceVariant,
               ),
-            ],
+            ),
+          ),
+      ],
+      child: SizedBox(
+        height: 48,
+        child: Center(
+          child: Text(
+            _speedLabel(speed),
+            style: AppTextStyles.figure.copyWith(
+              fontSize: 13,
+              color: colors.onSurfaceVariant,
+            ),
           ),
         ),
       ),
     );
   }
+}
+
+/// `0.5×`, `1×`, `1.25×`. A trailing `.0` would only make the label wider than
+/// the speeds either side of it.
+String _speedLabel(double speed) {
+  final String value =
+      speed == speed.roundToDouble() ? speed.toStringAsFixed(0) : '$speed';
+  return '$value×';
 }

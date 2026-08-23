@@ -35,7 +35,10 @@ dependencies:
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
 
-  # Text-to-speech for Chinese audio narration of each chapter.
+  # Plays the bundled chapter recordings, with a playback rate the reader sets.
+  audioplayers: ^6.5.0
+
+  # Text-to-speech, for chapters that do not have a recording yet.
   flutter_tts: ^4.2.0
 
 dev_dependencies:
@@ -85,6 +88,9 @@ flutter:
 
   assets:
     - assets/content.json
+    # One recording per chapter, named by number: assets/audio/1.mp3 … 81.mp3.
+    # Listed as a folder so newly added chapters are bundled without an edit.
+    - assets/audio/
 
   # Three roles, three families:
   #
