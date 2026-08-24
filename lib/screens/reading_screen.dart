@@ -151,13 +151,12 @@ class _ReadingScreenState extends State<ReadingScreen> {
 
   Future<void> _togglePlay() async {
     if (_isPlaying) {
-      await _audio.stop();
+      // Hold the chapter rather than end it: the highlighted words and the
+      // progress line stay where they are, marking the place the next tap
+      // carries on from.
+      await _audio.pause();
       if (mounted) {
-        setState(() {
-          _isPlaying = false;
-          _spoken = null;
-          _elapsed = Duration.zero;
-        });
+        setState(() => _isPlaying = false);
       }
       return;
     }

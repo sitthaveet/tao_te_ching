@@ -50,25 +50,38 @@ class AudioService {
   /// Whether narration — of either kind — is running.
   bool _playing = false;
 
+  /// Whether narration is held part-way through a chapter, waiting for [play]
+  /// to pick it back up.
+  bool _paused = false;
+
+  /// The chapter that is playing or paused, so a pause can only be resumed by
+  /// the chapter it belongs to. Null before the first [play] and after [stop].
+  int? _number;
+
   /// Whether the running narration is a recording rather than speech.
   bool _fromRecording = false;
 
   double _speed = defaultSpeed;
 
-  /// The text handed to the speech engine, kept so a change of speed can pick
-  /// the narration back up where it left off.
+  /// The text handed to the speech engine, kept so a change of speed, or a
+  /// pause, can pick the narration back up where it left off.
   String _text = '';
 
-  /// Index into [_text] where the running utterance began. Non-zero only after
-  /// [setSpeed] has restarted speech part-way through a chapter.
+  /// Index into [_text] where the running utterance began. Non-zero only when
+  /// speech was picked back up part-way through a chapter, after a pause or a
+  /// change of pace.
   int _utteranceStart = 0;
 
   /// Index into [_text] the engine is speaking right now.
   int _position = 0;
 
-  /// True while [setSpeed] is stopping an utterance in order to start it again
-  /// at the new pace, so that stop is not mistaken for the chapter ending.
-  bool _restarting = false;
+  /// Index into [_text] where paused speech is to be picked up again.
+  int _resumeAt = 0;
+
+  /// True while an utterance is being stopped in order to be continued — at a
+  /// new pace, or after a pause — so that stop is not mistaken for the chapter
+  /// ending. Cleared when the next utterance starts.
+  bool _interrupting = false;
 
   Duration _elapsed = Duration.zero;
   Duration _total = Duration.zero;
@@ -77,6 +90,10 @@ class AudioService {
   bool get canSpeak => _canSpeak;
 
   bool get isPlaying => _playing;
+
+  /// Whether narration is paused part-way through a chapter. The next [play]
+  /// of that chapter carries on from where it stopped.
+  bool get isPaused => _paused;
 
   /// The current speed, always one of [speeds].
   double get speed => _speed;
@@ -115,15 +132,55 @@ class AudioService {
   }
 
   /// Narrates chapter [number]: its recording if there is one, otherwise
-  /// [text] read aloud. Returns once playback has started for a recording, and
-  /// once the utterance has finished for speech; either way completion arrives
-  /// through [onComplete].
+  /// [text] read aloud.
+  ///
+  /// A chapter [pause]d part-way through carries on from where it stopped;
+  /// anything else begins at the top of the chapter. Returns once playback has
+  /// started for a recording, and once the utterance has finished for speech;
+  /// either way completion arrives through [onComplete].
   Future<void> play({required int number, required String text}) async {
+    if (_paused && number == _number) {
+      await _resume();
+      return;
+    }
+    _number = number;
     if (hasRecording(number)) {
       await _playRecording(number);
       return;
     }
     await _speak(text);
+  }
+
+  /// Holds narration where it stands. The chapter keeps its place, so the next
+  /// [play] of it continues rather than starting over.
+  ///
+  /// A recording simply pauses. Speech cannot be held mid-utterance by either
+  /// engine, so it is stopped and — on resuming — spoken again from the
+  /// character it had reached, the same way a change of pace is handled.
+  Future<void> pause() async {
+    if (!_playing) {
+      return;
+    }
+    _playing = false;
+    _paused = true;
+    if (_fromRecording) {
+      try {
+        await _player.pause();
+      } catch (_) {
+        // Ignore: the player keeps its position either way.
+      }
+      return;
+    }
+    await _pauseSpeech();
+  }
+
+  Future<void> _resume() async {
+    _paused = false;
+    if (_fromRecording) {
+      await _resumeRecording();
+      return;
+    }
+    await _resumeSpeech();
   }
 
   /// Sets playback to the entry of [speeds] nearest [value].
@@ -151,17 +208,20 @@ class AudioService {
       await _restartSpeech();
       return;
     }
-    // Nothing is playing, so the new pace only has to be waiting for whatever
-    // starts next.
+    // Nothing is running — idle, or a chapter waiting on a pause — so the new
+    // pace only has to be there for whatever starts, or carries on, next.
     await _setSpeechRate();
   }
 
   /// Interrupts whatever is playing.
   Future<void> stop() async {
     _playing = false;
-    _restarting = false;
+    _paused = false;
+    _number = null;
+    _interrupting = false;
     _utteranceStart = 0;
     _position = 0;
+    _resumeAt = 0;
     _elapsed = Duration.zero;
     _total = Duration.zero;
     try {
@@ -281,6 +341,20 @@ class AudioService {
     }
   }
 
+  /// Lets a paused recording carry on. The pace is set again first, in case it
+  /// was changed while the chapter was waiting.
+  Future<void> _resumeRecording() async {
+    _playing = true;
+    try {
+      await _player.setPlaybackRate(_speed);
+      await _player.resume();
+      onStart?.call();
+    } catch (error) {
+      _playing = false;
+      onError?.call('$error');
+    }
+  }
+
   // --- Speech ----------------------------------------------------------------
 
   /// Sets the language, the pace, and the platform audio session.
@@ -292,7 +366,7 @@ class AudioService {
 
     try {
       _tts.setStartHandler(() {
-        _restarting = false;
+        _interrupting = false;
         _playing = true;
         onStart?.call();
       });
@@ -303,21 +377,21 @@ class AudioService {
         onProgress?.call(_position, _utteranceStart + end);
       });
       _tts.setCompletionHandler(() {
-        if (_restarting) {
+        if (_interrupting) {
           return;
         }
         _playing = false;
         onComplete?.call();
       });
       _tts.setCancelHandler(() {
-        if (_restarting) {
+        if (_interrupting) {
           return;
         }
         _playing = false;
         onComplete?.call();
       });
       _tts.setErrorHandler((dynamic message) {
-        _restarting = false;
+        _interrupting = false;
         _playing = false;
         onError?.call('$message');
       });
@@ -351,10 +425,43 @@ class AudioService {
     }
     _fromRecording = false;
     _playing = true;
+    _interrupting = false;
     _text = text;
     _utteranceStart = 0;
     _position = 0;
+    _resumeAt = 0;
     await _tts.speak(text);
+  }
+
+  /// Stops the running utterance, remembering the character it had reached.
+  Future<void> _pauseSpeech() async {
+    // Hold back the stop's completion callback: to the reader the chapter is
+    // waiting, not finished.
+    _interrupting = true;
+    _resumeAt = _position.clamp(0, _text.length);
+    try {
+      await _tts.stop();
+    } catch (_) {
+      // Ignore: the engine falls silent either way, and the place to pick the
+      // chapter back up is already noted.
+    }
+  }
+
+  /// Speaks the rest of the chapter, from where [_pauseSpeech] left off.
+  Future<void> _resumeSpeech() async {
+    if (!_canSpeak) {
+      return;
+    }
+    final String rest = _text.substring(_resumeAt);
+    if (rest.isEmpty) {
+      // Paused on the last word: there is nothing left to read.
+      _playing = false;
+      onComplete?.call();
+      return;
+    }
+    _playing = true;
+    _utteranceStart = _resumeAt;
+    await _tts.speak(rest);
   }
 
   Future<void> _setSpeechRate() async {
@@ -374,12 +481,12 @@ class AudioService {
     final int resume = _position.clamp(0, _text.length);
     // Hold back the stop's completion callback: to the reader this is one
     // continuous narration, not a chapter that ended.
-    _restarting = true;
+    _interrupting = true;
     try {
       await _tts.stop();
       await _tts.setSpeechRate(_engineRate(_speed));
     } catch (error) {
-      _restarting = false;
+      _interrupting = false;
       _playing = false;
       onError?.call('$error');
       return;
