@@ -16,6 +16,9 @@ import 'package:flutter_tts/flutter_tts.dart';
 /// [play], so the UI can react the moment a chapter starts, advances, or is
 /// interrupted. [onPosition] moves the progress line under a recording;
 /// [onProgress] is what lets the text light up when the engine is speaking.
+///
+/// A recording can also be moved through with [seekTo]. Speech cannot: an
+/// utterance has no timeline to move along, only the words as they come.
 class AudioService {
   AudioService();
 
@@ -97,6 +100,11 @@ class AudioService {
 
   /// The current speed, always one of [speeds].
   double get speed => _speed;
+
+  /// Whether the chapter in hand can be moved through with [seekTo]. True only
+  /// for a recording whose length the player has reported — speech has no
+  /// timeline, and a recording's length is not known until it is loaded.
+  bool get canSeek => _fromRecording && _total > Duration.zero;
 
   /// Whether chapter [number] has a recording. When it does not, [play] falls
   /// back to the speech engine.
@@ -181,6 +189,36 @@ class AudioService {
       return;
     }
     await _resumeSpeech();
+  }
+
+  /// Moves the playing recording to [position], counted from the start of the
+  /// chapter. Positions outside the recording are pulled back inside it.
+  ///
+  /// The new position is reported through [onPosition] straight away rather
+  /// than waiting on the player, so the progress line follows the reader's
+  /// finger instead of trailing a channel round-trip behind it.
+  ///
+  /// Seeking a chapter that is not running leaves it held at the new position,
+  /// the same as a [pause] there: the next [play] of it carries on from the
+  /// point chosen rather than starting the chapter again.
+  Future<void> seekTo(Duration position) async {
+    if (!canSeek) {
+      return;
+    }
+    final Duration target = position < Duration.zero
+        ? Duration.zero
+        : (position > _total ? _total : position);
+    _elapsed = target;
+    onPosition?.call(_elapsed, _total);
+    if (!_playing) {
+      _paused = true;
+    }
+    try {
+      await _player.seek(target);
+    } catch (_) {
+      // Ignore: the position asked for is already the one being shown, and the
+      // player is left wherever it stands.
+    }
   }
 
   /// Sets playback to the entry of [speeds] nearest [value].

@@ -10,6 +10,10 @@ import '../theme/app_text_styles.dart';
 /// Width at which the two languages stop being stacked and sit side by side.
 const double _wideBreakpoint = 700;
 
+/// How far one tap of a skip button moves the recording. The two buttons wear
+/// `Icons.replay_5` and `Icons.forward_5`, so this cannot change on its own.
+const Duration _skipStep = Duration(seconds: 5);
+
 /// Reads one chapter, with the classical Chinese and the English translation
 /// held in a single scroll, and on-device narration of the Chinese.
 class ReadingScreen extends StatefulWidget {
@@ -188,6 +192,40 @@ class _ReadingScreenState extends State<ReadingScreen> {
     await _audio.play(number: _chapter.number, text: _chapter.chinese);
   }
 
+  /// Moves the recording to [fraction] of its length — where the reader let go
+  /// of the progress line.
+  Future<void> _seek(double fraction) async {
+    if (_total <= Duration.zero) {
+      return;
+    }
+    await _seekTo(_total * fraction.clamp(0.0, 1.0));
+  }
+
+  /// Moves the recording [offset] from where it stands: one tap of a skip
+  /// button. The ends of the chapter hold it, so skipping back near the
+  /// opening rewinds to the start rather than past it.
+  Future<void> _skip(Duration offset) async {
+    if (_total <= Duration.zero) {
+      return;
+    }
+    final Duration target = _elapsed + offset;
+    await _seekTo(
+      target < Duration.zero
+          ? Duration.zero
+          : (target > _total ? _total : target),
+    );
+  }
+
+  /// Moves the recording to [target].
+  ///
+  /// The elapsed time is set here as well as in the service so the line holds
+  /// the point chosen while the player catches up, rather than springing back
+  /// to the last position it reported.
+  Future<void> _seekTo(Duration target) async {
+    setState(() => _elapsed = target);
+    await _audio.seekTo(target);
+  }
+
   void _setSpeed(double speed) {
     // The service applies the new pace itself — to a recording where it
     // stands, to speech by picking the chapter back up. The label here only
@@ -257,6 +295,12 @@ class _ReadingScreenState extends State<ReadingScreen> {
               onPrevious: () => _goTo(_index - 1),
               onTogglePlay: _togglePlay,
               onNext: () => _goTo(_index + 1),
+              onSeek: _seek,
+              // Only a recording has a timeline to skip along — the same thing
+              // that decides whether the progress line can be taken hold of.
+              canSkip: _progress != null,
+              onSkipBack: () => _skip(-_skipStep),
+              onSkipForward: () => _skip(_skipStep),
               onSpeedChanged: _setSpeed,
             ),
           ],
@@ -309,53 +353,60 @@ class _ChapterPage extends StatelessWidget {
           alignment: Alignment.topCenter,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 980),
-            child: SingleChildScrollView(
-              padding: EdgeInsets.fromLTRB(24, wide ? 20 : 8, 24, 48),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: <Widget>[
-                  Text(
-                    chapter.chineseTitle,
-                    style: AppTextStyles.chapterTitle.copyWith(
-                      color: colors.onSurface,
+            // One selection across both languages, so a passage and its
+            // translation can be taken together. A long press starts it and
+            // raises Copy; dragging to select is a mouse gesture, so the
+            // swipe between chapters is left alone.
+            child: SelectionArea(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(24, wide ? 20 : 8, 24, 48),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      chapter.chineseTitle,
+                      style: AppTextStyles.chapterTitle.copyWith(
+                        color: colors.onSurface,
+                      ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  Divider(height: 1, color: colors.outlineVariant),
-                  SizedBox(height: wide ? 30 : 24),
-                  wide
-                      // The rule between the columns has to span whichever
-                      // language runs longer, so the row is measured before it is
-                      // laid out. One chapter's worth of text makes that cheap.
-                      ? IntrinsicHeight(
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                    const SizedBox(height: 14),
+                    Divider(height: 1, color: colors.outlineVariant),
+                    SizedBox(height: wide ? 30 : 24),
+                    wide
+                        // The rule between the columns has to span
+                        // whichever language runs longer, so the row is
+                        // measured before it is laid out. One chapter's
+                        // worth of text makes that cheap.
+                        ? IntrinsicHeight(
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                Expanded(flex: 5, child: source),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 28,
+                                  ),
+                                  child: VerticalDivider(
+                                    width: 1,
+                                    color: colors.outlineVariant,
+                                  ),
+                                ),
+                                Expanded(flex: 6, child: translation),
+                              ],
+                            ),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              Expanded(flex: 5, child: source),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 28,
-                                ),
-                                child: VerticalDivider(
-                                  width: 1,
-                                  color: colors.outlineVariant,
-                                ),
-                              ),
-                              Expanded(flex: 6, child: translation),
+                              source,
+                              const SizedBox(height: 26),
+                              Divider(height: 1, color: colors.outlineVariant),
+                              const SizedBox(height: 26),
+                              translation,
                             ],
                           ),
-                        )
-                      : Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            source,
-                            const SizedBox(height: 26),
-                            Divider(height: 1, color: colors.outlineVariant),
-                            const SizedBox(height: 26),
-                            translation,
-                          ],
-                        ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
@@ -424,11 +475,22 @@ class _Source extends StatelessWidget {
   }
 }
 
-/// Width of the speed control, and of the gap that balances it on the other
-/// side of the bar.
-const double _speedSlot = 56;
+/// The bar's controls at their two sizes.
+///
+/// Seven controls will not sit at tablet size across a phone without running
+/// off the edge, so a narrow bar takes each of them a step down and pulls its
+/// side padding in. [slot] is the width of the speed control, and of the gap
+/// that balances it on the other side.
+typedef _BarMetrics = ({double side, double slot, double button, double icon});
 
-/// Previous chapter, narration, next chapter — and the pace it is read at.
+const _BarMetrics _roomy = (side: 16.0, slot: 56.0, button: 48.0, icon: 24.0);
+const _BarMetrics _tight = (side: 8.0, slot: 40.0, button: 40.0, icon: 22.0);
+
+/// Width below which the bar is drawn tight — every phone, and no tablet.
+const double _tightBelow = 500;
+
+/// Previous chapter, back five seconds, narration, forward five seconds, next
+/// chapter — and the pace it is all read at.
 class _PlayerBar extends StatelessWidget {
   const _PlayerBar({
     required this.isPlaying,
@@ -437,9 +499,13 @@ class _PlayerBar extends StatelessWidget {
     required this.speed,
     required this.canGoPrevious,
     required this.canGoNext,
+    required this.canSkip,
     required this.onPrevious,
     required this.onTogglePlay,
     required this.onNext,
+    required this.onSeek,
+    required this.onSkipBack,
+    required this.onSkipForward,
     required this.onSpeedChanged,
   });
 
@@ -459,9 +525,24 @@ class _PlayerBar extends StatelessWidget {
 
   final bool canGoPrevious;
   final bool canGoNext;
+
+  /// Whether there is a recording to move five seconds along. False for a
+  /// chapter the speech engine is reading: an utterance has no timeline.
+  final bool canSkip;
+
   final VoidCallback onPrevious;
   final VoidCallback onTogglePlay;
   final VoidCallback onNext;
+
+  /// Moves the recording to a fraction of its length. Completes once the
+  /// player has been moved, which is what tells the progress line it can go
+  /// back to following playback.
+  final Future<void> Function(double fraction) onSeek;
+
+  /// Move the recording five seconds either way from where it stands.
+  final VoidCallback onSkipBack;
+  final VoidCallback onSkipForward;
+
   final ValueChanged<double> onSpeedChanged;
 
   @override
@@ -478,89 +559,277 @@ class _PlayerBar extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          // A hairline of the chapter's wave colour, filling as the recording
-          // plays. It rides the bar's own top edge, so a chapter that is being
-          // spoken rather than played leaves nothing but the border.
-          SizedBox(
-            height: 2,
-            child: progress == null
-                ? null
-                : LinearProgressIndicator(
-                    value: progress,
-                    minHeight: 2,
-                    color: tide,
-                    backgroundColor: colors.surfaceContainer,
-                  ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-            // Held to a hand's width so the controls stay together on a tablet
-            // instead of drifting out to the far corners of the screen.
-            child: Center(
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 460),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: <Widget>[
-                    // Balances the speed control opposite, so the three
-                    // transport controls stay centred on the bar.
-                    const SizedBox(width: _speedSlot),
-                    IconButton(
-                      onPressed: canGoPrevious ? onPrevious : null,
-                      tooltip: 'Previous chapter',
-                      icon: const Icon(Icons.arrow_back),
-                    ),
-                    Column(
-                      mainAxisSize: MainAxisSize.min,
+          _ProgressLine(progress: progress, tide: tide, onSeek: onSeek),
+          LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final _BarMetrics bar = constraints.maxWidth < _tightBelow
+                  ? _tight
+                  : _roomy;
+
+              return Padding(
+                padding: EdgeInsets.fromLTRB(bar.side, 2, bar.side, 12),
+                // Held to a hand's width so the controls stay together on a
+                // tablet instead of drifting out to the far corners of the
+                // screen.
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 460),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: <Widget>[
-                        FilledButton(
-                          onPressed: onTogglePlay,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: tide,
-                            foregroundColor: theme.brightness == Brightness.light
-                                ? AppColors.white
-                                : AppColors.paperDark,
-                            shape: const CircleBorder(),
-                            padding: EdgeInsets.zero,
-                            minimumSize: const Size(54, 54),
-                            elevation: 0,
-                          ),
-                          child: Icon(
-                            isPlaying
-                                ? Icons.stop_rounded
-                                : Icons.play_arrow_rounded,
-                            size: 26,
-                            semanticLabel: action,
+                        // Balances the speed control opposite, so narration's
+                        // own controls stay centred on the bar.
+                        SizedBox(width: bar.slot),
+                        _BarButton(
+                          icon: Icons.arrow_back,
+                          tooltip: 'Previous chapter',
+                          onPressed: canGoPrevious ? onPrevious : null,
+                          metrics: bar,
+                        ),
+                        _BarButton(
+                          icon: Icons.replay_5,
+                          tooltip: 'Back 5 seconds',
+                          onPressed: canSkip ? onSkipBack : null,
+                          metrics: bar,
+                        ),
+                        // The one control that can be asked to give ground.
+                        // Below the width seven controls want, the caption
+                        // fades away at its edge rather than the row striping
+                        // itself yellow and black.
+                        Flexible(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: <Widget>[
+                              FilledButton(
+                                onPressed: onTogglePlay,
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: tide,
+                                  foregroundColor:
+                                      theme.brightness == Brightness.light
+                                      ? AppColors.white
+                                      : AppColors.paperDark,
+                                  shape: const CircleBorder(),
+                                  padding: EdgeInsets.zero,
+                                  minimumSize: const Size(54, 54),
+                                  elevation: 0,
+                                ),
+                                child: Icon(
+                                  isPlaying
+                                      ? Icons.stop_rounded
+                                      : Icons.play_arrow_rounded,
+                                  size: 26,
+                                  semanticLabel: action,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                action,
+                                maxLines: 1,
+                                softWrap: false,
+                                overflow: TextOverflow.fade,
+                                style: AppTextStyles.caption.copyWith(
+                                  fontSize: 12,
+                                  color: colors.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 6),
-                        Text(
-                          action,
-                          style: AppTextStyles.caption.copyWith(
-                            fontSize: 12,
-                            color: colors.onSurfaceVariant,
+                        _BarButton(
+                          icon: Icons.forward_5,
+                          tooltip: 'Forward 5 seconds',
+                          onPressed: canSkip ? onSkipForward : null,
+                          metrics: bar,
+                        ),
+                        _BarButton(
+                          icon: Icons.arrow_forward,
+                          tooltip: 'Next chapter',
+                          onPressed: canGoNext ? onNext : null,
+                          metrics: bar,
+                        ),
+                        SizedBox(
+                          width: bar.slot,
+                          child: _SpeedButton(
+                            speed: speed,
+                            onChanged: onSpeedChanged,
                           ),
                         ),
                       ],
                     ),
-                    IconButton(
-                      onPressed: canGoNext ? onNext : null,
-                      tooltip: 'Next chapter',
-                      icon: const Icon(Icons.arrow_forward),
-                    ),
-                    SizedBox(
-                      width: _speedSlot,
-                      child: _SpeedButton(
-                        speed: speed,
-                        onChanged: onSpeedChanged,
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// One of the four buttons flanking the play control.
+///
+/// Drawn to the box [metrics] gives it rather than to whatever the theme would
+/// choose: with seven controls sharing a phone's width there is no room left
+/// over to be surprised by. The glyphs stay well apart even where the boxes
+/// nearly touch, since each carries its own padding in to the icon.
+class _BarButton extends StatelessWidget {
+  const _BarButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+    required this.metrics,
+  });
+
+  final IconData icon;
+  final String tooltip;
+
+  /// Null where there is nothing for the button to act on, which greys it
+  /// out: the chapter arrows at either end of the book, and the skip buttons
+  /// wherever there is no recording running to move through.
+  final VoidCallback? onPressed;
+
+  final _BarMetrics metrics;
+
+  @override
+  Widget build(BuildContext context) {
+    return IconButton(
+      onPressed: onPressed,
+      tooltip: tooltip,
+      icon: Icon(icon),
+      style: IconButton.styleFrom(
+        iconSize: metrics.icon,
+        minimumSize: Size.square(metrics.button),
+        maximumSize: Size.square(metrics.button),
+        padding: EdgeInsets.zero,
+        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      ),
+    );
+  }
+}
+
+/// Height of the strip the progress line is drawn in. The line itself is a
+/// hairline at the top of it; the rest is there for the finger, which needs
+/// somewhere to land that a two-pixel rule cannot give it.
+const double _progressStrip = 16;
+
+/// A hairline of the chapter's wave colour, filling as the recording plays,
+/// and the place to take hold of it.
+///
+/// It rides the bar's own top edge, so a chapter being spoken rather than
+/// played — speech has no length to measure against — leaves nothing but the
+/// border. Where there is a recording, dragging anywhere along the strip moves
+/// playback to that point in the chapter, and a tap jumps straight to it.
+///
+/// While the finger is down the line follows it rather than the player: the
+/// dragged position stands until the seek has gone through, so a last position
+/// still in flight from the old point cannot pull the line backwards.
+class _ProgressLine extends StatefulWidget {
+  const _ProgressLine({
+    required this.progress,
+    required this.tide,
+    required this.onSeek,
+  });
+
+  /// How far through the recording playback has come, or null when a recording
+  /// is not what is playing — and so nothing to take hold of.
+  final double? progress;
+
+  final Color tide;
+  final Future<void> Function(double fraction) onSeek;
+
+  @override
+  State<_ProgressLine> createState() => _ProgressLineState();
+}
+
+class _ProgressLineState extends State<_ProgressLine> {
+  /// Where the finger is, as a fraction of the chapter, while it is down or
+  /// its seek is still going through. Null when playback is left to itself.
+  double? _held;
+
+  bool get _seekable => widget.progress != null;
+
+  /// The point under [globalPosition] as a fraction of the whole strip.
+  double _fractionAt(Offset globalPosition) {
+    final RenderBox box = context.findRenderObject()! as RenderBox;
+    final double width = box.size.width;
+    if (width <= 0) {
+      return 0;
+    }
+    return (box.globalToLocal(globalPosition).dx / width).clamp(0.0, 1.0);
+  }
+
+  void _hold(Offset globalPosition) {
+    setState(() => _held = _fractionAt(globalPosition));
+  }
+
+  /// Moves playback to where the finger let go, keeping the line there until
+  /// the player has been moved.
+  Future<void> _release() async {
+    final double? at = _held;
+    if (at == null) {
+      return;
+    }
+    await widget.onSeek(at);
+    if (mounted) {
+      setState(() => _held = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme colors = Theme.of(context).colorScheme;
+    final double? shown = _held ?? widget.progress;
+    final bool holding = _held != null;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTapDown: _seekable
+          ? (TapDownDetails d) => _hold(d.globalPosition)
+          : null,
+      onTapUp: _seekable ? (TapUpDetails _) => _release() : null,
+      onTapCancel: _seekable ? () => setState(() => _held = null) : null,
+      onHorizontalDragStart: _seekable
+          ? (DragStartDetails d) => _hold(d.globalPosition)
+          : null,
+      onHorizontalDragUpdate: _seekable
+          ? (DragUpdateDetails d) => _hold(d.globalPosition)
+          : null,
+      onHorizontalDragEnd: _seekable ? (DragEndDetails _) => _release() : null,
+      onHorizontalDragCancel: _seekable
+          ? () => setState(() => _held = null)
+          : null,
+      child: SizedBox(
+        height: _progressStrip,
+        width: double.infinity,
+        child: shown == null
+            ? null
+            : Semantics(
+                slider: true,
+                label: 'Playback position',
+                value: '${(shown * 100).round()}%',
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 120),
+                    curve: Curves.easeOut,
+                    // Spans the bar: [Align] passes loose constraints down, so
+                    // without this the line would shrink to the length played
+                    // and sit in the middle of the screen.
+                    width: double.infinity,
+                    // Thickens under the finger: the only sign the line needs
+                    // to give that it is the reader moving it and not the
+                    // recording.
+                    height: holding ? 4 : 2,
+                    color: colors.outlineVariant,
+                    child: FractionallySizedBox(
+                      alignment: Alignment.centerLeft,
+                      widthFactor: shown,
+                      child: ColoredBox(color: widget.tide),
+                    ),
+                  ),
+                ),
+              ),
       ),
     );
   }
@@ -621,7 +890,8 @@ class _SpeedButton extends StatelessWidget {
 /// `0.5×`, `1×`, `1.25×`. A trailing `.0` would only make the label wider than
 /// the speeds either side of it.
 String _speedLabel(double speed) {
-  final String value =
-      speed == speed.roundToDouble() ? speed.toStringAsFixed(0) : '$speed';
+  final String value = speed == speed.roundToDouble()
+      ? speed.toStringAsFixed(0)
+      : '$speed';
   return '$value×';
 }
